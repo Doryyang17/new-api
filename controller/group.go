@@ -26,22 +26,21 @@ func GetGroups(c *gin.Context) {
 }
 
 func GetUserGroups(c *gin.Context) {
-	usableGroups := make(map[string]map[string]interface{})
+	usableGroups := make(map[string]map[string]any)
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 	levelKey := common.GetContextKeyString(c, constant.ContextKeyUserLevel)
-	userId := c.GetInt("id")
-	if userId > 0 && userGroup == "" {
+	if userId := c.GetInt("id"); userId > 0 && userGroup == "" {
 		if user, err := model.GetUserCache(userId); err == nil {
 			userGroup = user.Group
 			levelKey = user.LevelKey
 		}
 	}
 	userUsableGroups := service.GetUserUsableGroups(userGroup)
-	for groupName, _ := range ratio_setting.GetGroupRatioCopy() {
+	for groupName := range ratio_setting.GetGroupRatioCopy() {
 		// UserUsableGroups contains the groups that the user can use
 		if desc, ok := userUsableGroups[groupName]; ok {
 			ratioInfo := service.ResolveUserGroupRatio(userGroup, groupName, levelKey)
-			usableGroups[groupName] = map[string]interface{}{
+			usableGroups[groupName] = map[string]any{
 				"ratio":            ratioInfo.GroupRatio,
 				"base_ratio":       ratioInfo.BaseGroupRatio,
 				"user_level_ratio": ratioInfo.UserLevelRatio,
