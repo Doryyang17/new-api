@@ -69,7 +69,7 @@ func TestCheckinBonusFundingUsesBonusBeforeWallet(t *testing.T) {
 			}
 
 			require.NoError(t, funding.PreConsume(tt.preConsume))
-			require.NoError(t, funding.Settle(tt.actual-tt.preConsume))
+			require.NoError(t, funding.Settle(tt.actual-tt.preConsume, nil))
 
 			require.NoError(t, model.DB.First(bonus, bonus.Id).Error)
 			assert.Equal(t, tt.wantBonusRemain, bonus.RemainingAmount)
@@ -165,7 +165,7 @@ func TestCheckinBonusFundingPreservesSubscriptionSettlement(t *testing.T) {
 	}
 
 	require.NoError(t, funding.PreConsume(100))
-	require.NoError(t, funding.Settle(-50))
+	require.NoError(t, funding.Settle(-50, nil))
 
 	require.NoError(t, model.DB.First(subscription, subscription.Id).Error)
 	assert.Equal(t, int64(20), subscription.AmountUsed)
@@ -273,7 +273,7 @@ func TestExpiredCheckinBonusDoesNotParticipateInFunding(t *testing.T) {
 	}
 
 	require.NoError(t, funding.PreConsume(20))
-	require.NoError(t, funding.Settle(0))
+	require.NoError(t, funding.Settle(0, nil))
 	assert.Equal(t, 80, walletQuota(t, 530))
 	require.NoError(t, model.DB.First(bonus, bonus.Id).Error)
 	assert.Equal(t, 30, bonus.RemainingAmount)
@@ -525,7 +525,8 @@ func TestBonusFundedRequestStillCountsFullUsageAndRankingStats(t *testing.T) {
 		Group:            "default",
 		Other:            other,
 	})
-	model.SaveQuotaDataCache()
+	stopUpdater := model.StartQuotaDataUpdater()
+	require.NoError(t, stopUpdater(t.Context()))
 
 	var user model.User
 	var channel model.Channel

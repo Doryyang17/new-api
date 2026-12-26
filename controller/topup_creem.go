@@ -116,6 +116,7 @@ func (*CreemAdaptor) RequestPay(c *gin.Context, req *CreemPayRequest) {
 	// 先创建订单记录，使用产品配置的金额和充值额度
 	topUp := &model.TopUp{
 		UserId:          id,
+		CreditedQuota:   selectedProduct.Quota,
 		Amount:          selectedProduct.Quota, // 充值额度
 		Money:           selectedProduct.Price, // 支付金额
 		TradeNo:         referenceId,
@@ -123,9 +124,6 @@ func (*CreemAdaptor) RequestPay(c *gin.Context, req *CreemPayRequest) {
 		PaymentProvider: model.PaymentProviderCreem,
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
-	}
-	if !prepareTopUpCreditedQuotaForPayment(c, topUp) {
-		return
 	}
 	err = topUp.Insert()
 	if err != nil {

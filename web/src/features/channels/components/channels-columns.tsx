@@ -771,8 +771,10 @@ export function useChannelsColumns(options: {
 
           // Regular channel row
           const settings = parseChannelSettings(channel.setting)
-          const isPassThrough = settings.pass_through_body_enabled === true
-          const hasParamOverride = Boolean(channel.param_override?.trim())
+          const isPassThrough = settings?.pass_through_body_enabled === true
+          const hasParamOverride =
+            channel.has_param_override ??
+            Boolean(channel.param_override?.trim())
 
           return (
             <div className='flex max-w-full min-w-0 items-center gap-2'>
@@ -804,7 +806,10 @@ export function useChannelsColumns(options: {
                       <Tooltip>
                         <TooltipTrigger
                           render={
-                            <SlidersHorizontal className='text-info h-3.5 w-3.5 flex-shrink-0' />
+                            <SlidersHorizontal
+                              aria-label={t('Override request parameters')}
+                              className='text-info h-3.5 w-3.5 flex-shrink-0'
+                            />
                           }
                         />
                         <TooltipContent side='top'>

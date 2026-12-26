@@ -146,7 +146,8 @@ func taskAdjustFunding(task *model.Task, delta int) error {
 			task.PrivateData.SubscriptionId = result.UserSubscriptionId
 			return nil
 		}
-		return model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		_, err := model.SettleUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		return err
 	}
 	if delta > 0 {
 		return model.DecreaseUserQuota(task.UserId, delta, false)
@@ -395,6 +396,8 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	if !tokenHandled {
 		taskAdjustTokenQuota(ctx, task, -quota)
 	}
+	model.UpdateUserUsedQuota(task.UserId, -quota)
+	model.UpdateChannelUsedQuota(task.ChannelId, -quota)
 	// 3. 记录日志
 	other := taskBillingOther(task)
 	other.SetPublic("task_id", task.TaskID)
@@ -477,13 +480,15 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		logger.LogError(ctx, common.LogText("failed to write back the settled task quota, task %s: %s", task.TaskID, err.Error()))
 	}
 
+	// A task has already counted as a request at submission.
+	model.UpdateUserUsedQuota(task.UserId, quotaDelta)
+	model.UpdateChannelUsedQuota(task.ChannelId, quotaDelta)
 	var logType int
 	var logQuota int
 	if quotaDelta > 0 {
 		logType = model.LogTypeConsume
 		logQuota = quotaDelta
-		model.UpdateUserUsedQuotaAndRequestCount(task.UserId, quotaDelta)
-		model.UpdateChannelUsedQuota(task.ChannelId, quotaDelta)
+
 	} else {
 		logType = model.LogTypeRefund
 		logQuota = -quotaDelta

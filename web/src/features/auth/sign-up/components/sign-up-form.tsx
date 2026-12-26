@@ -31,6 +31,7 @@ import {
   PasswordStrength,
 } from '@/components/password-strength'
 import { Turnstile } from '@/components/turnstile'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
   Form,
@@ -75,19 +76,15 @@ export function SignUpForm({
   const [wechatCode, setWeChatCode] = useState('')
   const [isWeChatDialogOpen, setIsWeChatDialogOpen] = useState(false)
   const [isWeChatSubmitting, setIsWeChatSubmitting] = useState(false)
-  const [turnstileWidgetKey, setTurnstileWidgetKey] = useState(0)
   const legalConsentErrorMessage = t('Please agree to the legal terms first')
 
   const { status } = useStatus()
   const {
     isTurnstileEnabled,
-    turnstileSiteKey,
-    turnstileToken,
-    turnstileResetKey,
-    handleTurnstileVerify,
-    handleTurnstileError,
-    resetTurnstile,
-    validateTurnstile,
+    turnstileReady,
+    turnstileWidgetKey,
+    turnstileProps,
+    consumeTurnstileToken,
   } = useTurnstile()
   const { redirectToLogin, handleLoginResult } = useAuthRedirect()
   const {
@@ -95,10 +92,7 @@ export function SignUpForm({
     secondsLeft,
     isActive,
     sendCode,
-  } = useEmailVerification({
-    turnstileToken,
-    validateTurnstile,
-  })
+  } = useEmailVerification(consumeTurnstileToken)
 
   const form = useForm<z.infer<typeof registerFormSchema>>({
     resolver: zodResolver(registerFormSchema),
@@ -116,13 +110,21 @@ export function SignUpForm({
     name: 'confirmPassword',
   })
 
-  const emailValue = form.watch('email')
-  const registrationCodeValue = form.watch('registrationCode') ?? ''
-  const emailVerificationRequired = !!status?.email_verification
+  const emailValue = useWatch({ control: form.control, name: 'email' })
+  const registrationCodeValue =
+    useWatch({ control: form.control, name: 'registrationCode' }) ?? ''
   const registrationCodeRequired = Boolean(
     status?.registration_code_register_enabled ??
     status?.data?.registration_code_register_enabled
   )
+  const registrationEnabled =
+    status?.register_enabled ?? status?.data?.register_enabled ?? true
+  const passwordRegisterEnabled =
+    status?.password_register_enabled ??
+    status?.data?.password_register_enabled ??
+    true
+  const emailVerificationRequired =
+    status?.email_verification ?? status?.data?.email_verification ?? false
   const hasUserAgreement = Boolean(status?.user_agreement_enabled)
   const hasPrivacyPolicy = Boolean(status?.privacy_policy_enabled)
   const requiresLegalConsent = hasUserAgreement || hasPrivacyPolicy
@@ -131,7 +133,6 @@ export function SignUpForm({
     status?.data?.oauth_register_enabled ??
     true
   const hasWeChatLogin = Boolean(status?.wechat_login)
-  const turnstileReady = !isTurnstileEnabled || Boolean(turnstileToken)
 
   const getNormalizedRegistrationCode = () =>
     registrationCodeValue.trim().toUpperCase()
@@ -167,13 +168,7 @@ export function SignUpForm({
     )
   }, [status])
 
-  useEffect(() => {
-    if (requiresLegalConsent) {
-      setAgreedToLegal(false)
-    } else {
-      setAgreedToLegal(true)
-    }
-  }, [requiresLegalConsent])
+  if (!requiresLegalConsent && agreedToLegal) setAgreedToLegal(false)
 
   useEffect(() => {
     const aff = new URLSearchParams(window.location.search).get('aff')?.trim()
@@ -183,6 +178,14 @@ export function SignUpForm({
   }, [])
 
   async function onSubmit(data: z.infer<typeof registerFormSchema>) {
+    if (
+      !registrationEnabled ||
+      !passwordRegisterEnabled ||
+      isSendingCode ||
+      isLoading
+    ) {
+      return
+    }
     if (requiresLegalConsent && !agreedToLegal) {
       toast.error(legalConsentErrorMessage)
       return
@@ -200,8 +203,6 @@ export function SignUpForm({
       }
     }
 
-    if (!validateTurnstile()) return
-
     const registrationCode = (data.registrationCode ?? '').trim().toUpperCase()
     if (
       registrationCodeRequired &&
@@ -212,6 +213,9 @@ export function SignUpForm({
       })
       return
     }
+
+    const turnstileToken = consumeTurnstileToken()
+    if (turnstileToken === null) return
 
     setIsLoading(true)
     try {
@@ -231,23 +235,14 @@ export function SignUpForm({
         toast.success(t('Account created! Please sign in'))
         redirectToLogin()
       } else {
-        resetTurnstile()
         handleServerError(createServerError(res, t('Failed to create account')))
       }
     } catch (error) {
-      resetTurnstile()
       handleServerError(
         AuthOperationError.from(error, t('Failed to create account'))
       )
     } finally {
       setIsLoading(false)
-    }
-  }
-
-  async function handleSendVerificationCode() {
-    if (await sendCode(emailValue || '')) {
-      resetTurnstile()
-      setTurnstileWidgetKey((current) => current + 1)
     }
   }
 
@@ -299,6 +294,16 @@ export function SignUpForm({
     }
   }
 
+  if (!registrationEnabled) {
+    return (
+      <Alert>
+        <AlertDescription>
+          {t('New user registration has been disabled by administrator')}
+        </AlertDescription>
+      </Alert>
+    )
+  }
+
   let verificationCodeAction: ReactNode = t('Send code')
   if (isActive) {
     verificationCodeAction = t('Resend ({{seconds}}s)', {
@@ -308,49 +313,10 @@ export function SignUpForm({
     verificationCodeAction = <Loader2 className='h-4 w-4 animate-spin' />
   }
 
-  return (
-    <Form {...form}>
-      <form
-        onSubmit={form.handleSubmit(onSubmit)}
-        className={cn('grid gap-4', className)}
-        {...props}
-      >
-        {registrationCodeRequired && (
-          <FormField
-            control={form.control}
-            name='registrationCode'
-            render={({ field }) => (
-              <FormItem>
-                <FormLabel>{t('Registration code')}</FormLabel>
-                <FormControl>
-                  <Input
-                    placeholder={t('Please enter your registration code')}
-                    autoComplete='one-time-code'
-                    maxLength={REGISTRATION_CODE_LENGTH}
-                    value={field.value ?? ''}
-                    onChange={(event) => {
-                      const value = event.target.value
-                        .toUpperCase()
-                        .replaceAll(/[^A-Z0-9]/g, '')
-                        .slice(0, REGISTRATION_CODE_LENGTH)
-                      field.onChange(value)
-                    }}
-                    onBlur={field.onBlur}
-                    name={field.name}
-                    ref={field.ref}
-                  />
-                </FormControl>
-                <FormDescription>
-                  {t(
-                    'Enter the 20-character code provided by the administrator.'
-                  )}
-                </FormDescription>
-                <FormMessage />
-              </FormItem>
-            )}
-          />
-        )}
-
+  let passwordFields: ReactNode
+  if (passwordRegisterEnabled) {
+    passwordFields = (
+      <>
         {/* Username Field */}
         <FormField
           control={form.control}
@@ -457,28 +423,77 @@ export function SignUpForm({
                   !emailValue ||
                   !turnstileReady
                 }
-                onClick={handleSendVerificationCode}
+                onClick={() => void sendCode(emailValue || '')}
               >
                 {verificationCodeAction}
               </Button>
             </div>
           </>
         )}
+      </>
+    )
+  } else {
+    passwordFields = (
+      <Alert>
+        <AlertDescription>
+          {t(
+            'Password registration has been disabled by administrator, please use third-party account verification'
+          )}
+        </AlertDescription>
+      </Alert>
+    )
+  }
 
+  return (
+    <Form {...form}>
+      <form
+        onSubmit={form.handleSubmit(onSubmit)}
+        className={cn('grid gap-4', className)}
+        {...props}
+      >
+        {registrationCodeRequired && (
+          <FormField
+            control={form.control}
+            name='registrationCode'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Registration code')}</FormLabel>
+                <FormControl>
+                  <Input
+                    placeholder={t('Please enter your registration code')}
+                    autoComplete='one-time-code'
+                    maxLength={REGISTRATION_CODE_LENGTH}
+                    value={field.value ?? ''}
+                    onChange={(event) => {
+                      const value = event.target.value
+                        .toUpperCase()
+                        .replaceAll(/[^A-Z0-9]/g, '')
+                        .slice(0, REGISTRATION_CODE_LENGTH)
+                      field.onChange(value)
+                    }}
+                    onBlur={field.onBlur}
+                    name={field.name}
+                    ref={field.ref}
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t(
+                    'Enter the 20-character code provided by the administrator.'
+                  )}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+        )}
+
+        {passwordFields}
         {/* Turnstile */}
         {isTurnstileEnabled && (
           <div className='mt-2'>
-            <Turnstile
-              key={turnstileWidgetKey}
-              siteKey={turnstileSiteKey}
-              onVerify={handleTurnstileVerify}
-              onExpire={resetTurnstile}
-              onError={handleTurnstileError}
-              resetKey={turnstileResetKey}
-            />
+            <Turnstile key={turnstileWidgetKey} {...turnstileProps} />
           </div>
         )}
-
         <LegalConsent
           status={status}
           checked={agreedToLegal}
@@ -487,18 +502,21 @@ export function SignUpForm({
         />
 
         {/* Submit Button */}
-        <Button
-          type='submit'
-          className='mt-2 w-full justify-center gap-2'
-          disabled={
-            isLoading ||
-            (requiresLegalConsent && !agreedToLegal) ||
-            !turnstileReady
-          }
-        >
-          {isLoading ? <Loader2 className='h-4 w-4 animate-spin' /> : null}
-          {t('Create account')}
-        </Button>
+        {passwordRegisterEnabled && (
+          <Button
+            type='submit'
+            className='mt-2 w-full justify-center gap-2'
+            disabled={
+              isLoading ||
+              isSendingCode ||
+              (requiresLegalConsent && !agreedToLegal) ||
+              !turnstileReady
+            }
+          >
+            {isLoading ? <Loader2 className='h-4 w-4 animate-spin' /> : null}
+            {t('Create account')}
+          </Button>
+        )}
 
         {oauthRegisterEnabled && (
           <OAuthProviders

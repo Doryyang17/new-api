@@ -19,11 +19,13 @@ For commercial licensing, please contact support@quantumnous.com
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Alert, AlertDescription } from '@/components/ui/alert'
+
 declare global {
   interface Window {
     turnstile?: {
       render: (element: HTMLElement, options: Record<string, unknown>) => string
-      reset?: (widgetId?: string) => void
+      remove?: (widgetId: string) => void
     }
   }
 }
@@ -33,7 +35,6 @@ interface TurnstileProps {
   onVerify: (token: string) => void
   onExpire?: () => void
   onError?: (message: string) => void
-  resetKey?: number
   className?: string
 }
 
@@ -47,18 +48,22 @@ export function Turnstile({
   onVerify,
   onExpire,
   onError,
-  resetKey,
   className,
 }: TurnstileProps) {
   const { t } = useTranslation()
   const ref = useRef<HTMLDivElement | null>(null)
   const widgetIdRef = useRef<string | null>(null)
-  const lastResetKeyRef = useRef(resetKey)
   const [message, setMessage] = useState('')
   const [isLoading, setIsLoading] = useState(true)
 
   useEffect(() => {
+    if (!siteKey) return
     let isMounted = true
+    const dispose = () => {
+      isMounted = false
+      if (widgetIdRef.current) window.turnstile?.remove?.(widgetIdRef.current)
+      widgetIdRef.current = null
+    }
 
     const fail = (nextMessage: string) => {
       if (!isMounted) return
@@ -74,11 +79,13 @@ export function Turnstile({
         widgetIdRef.current = window.turnstile.render(ref.current, {
           sitekey: siteKey,
           callback: (token: string) => {
+            if (!isMounted) return
             setIsLoading(false)
             setMessage('')
             onVerify(token)
           },
           'error-callback': () => {
+            if (!isMounted) return
             const nextMessage = t(
               'Cloudflare human check reported an error. Please refresh the page or contact the administrator.'
             )
@@ -86,6 +93,7 @@ export function Turnstile({
             fail(nextMessage)
           },
           'expired-callback': () => {
+            if (!isMounted) return
             const nextMessage = t(
               'Cloudflare human check expired. Please complete it again.'
             )
@@ -93,6 +101,7 @@ export function Turnstile({
             fail(nextMessage)
           },
           'timeout-callback': () => {
+            if (!isMounted) return
             const nextMessage = t(
               'Cloudflare human check timed out. Please refresh the page or contact the administrator.'
             )
@@ -111,9 +120,7 @@ export function Turnstile({
 
     if (window.turnstile) {
       render()
-      return () => {
-        isMounted = false
-      }
+      return dispose
     }
 
     const handleLoad = () => {
@@ -157,24 +164,22 @@ export function Turnstile({
     }, TURNSTILE_LOAD_TIMEOUT_MS)
 
     return () => {
-      isMounted = false
+      dispose()
       clearTimeout(timeoutId)
       script.removeEventListener('load', handleLoad)
       script.removeEventListener('error', handleError)
     }
   }, [siteKey, onVerify, onExpire, onError, t])
 
-  useEffect(() => {
-    if (resetKey === undefined || resetKey === lastResetKeyRef.current) return
-    lastResetKeyRef.current = resetKey
-    if (!widgetIdRef.current || !window.turnstile?.reset) return
-
-    try {
-      window.turnstile.reset(widgetIdRef.current)
-    } catch {
-      /* empty */
-    }
-  }, [resetKey])
+  if (!siteKey) {
+    return (
+      <Alert variant='destructive'>
+        <AlertDescription>
+          {t('Turnstile is enabled but site key is empty.')}
+        </AlertDescription>
+      </Alert>
+    )
+  }
 
   return (
     <div className={className}>

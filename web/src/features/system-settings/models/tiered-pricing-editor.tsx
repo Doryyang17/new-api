@@ -1138,6 +1138,7 @@ function LlmPromptHelper({ modelName }: LlmPromptHelperProps) {
 export type TieredPricingEditorProps = {
   currency?: PricingCurrency
   modelName?: string
+  supportsImages?: boolean
   billingExpr: string
   requestRuleExpr: string
   onBillingExprChange: (next: string) => void
@@ -1155,6 +1156,7 @@ function parseTierEditorDocument(source: string): VisualBillingDocument | null {
 export const TieredPricingEditor = memo(function TieredPricingEditor({
   currency = USD_PRICING_CURRENCY,
   modelName,
+  supportsImages,
   billingExpr: currentExpr,
   requestRuleExpr: currentRequestRuleExpr,
   onBillingExprChange,
@@ -1205,6 +1207,10 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
   const canUseVisualRules =
     !ruleExpr || tryParseRequestRuleExpr(ruleExpr) !== null
   const effectiveExpr = baseExpr
+  const imagePricing =
+    supportsImages && serialized?.ok
+      ? compileBillingExpression(serialized.source)
+      : null
 
   const handleDocumentChange = useCallback(
     (next: VisualBillingDocument) => {
@@ -1335,6 +1341,10 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
             key={`${modelName ?? ''}:${visualDocument.source}`}
             modelName={modelName}
             document={visualDocument}
+            showImageRequestHint={
+              imagePricing?.status === 'ready' &&
+              !imagePricing.variables.has('image_count')
+            }
             currency={currency}
             issues={serialized && !serialized.ok ? serialized.issues : []}
             onChange={handleDocumentChange}

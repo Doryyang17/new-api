@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,6 +72,80 @@ func TestMain(m *testing.M) {
 	}
 
 	os.Exit(m.Run())
+}
+
+type shutdownRefundFunding struct {
+	FundingSource
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (f *shutdownRefundFunding) Refund() error {
+	close(f.entered)
+	<-f.release
+	return f.FundingSource.Refund()
+}
+
+func TestWaitBillingRefundsJoinsBalanceChanges(t *testing.T) {
+	truncate(t)
+	seedUser(t, 1, 900)
+	seedToken(t, 1, 1, "shutdown-refund-token", 900)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	t.Cleanup(func() { require.NoError(t, WaitBillingRefunds(context.Background())) })
+	refund := func(amount int) func() {
+		funding := &shutdownRefundFunding{
+			FundingSource: &WalletFunding{userId: 1, consumed: amount},
+			entered:       make(chan struct{}),
+			release:       make(chan struct{}),
+		}
+		release := sync.OnceFunc(func() { close(funding.release) })
+		t.Cleanup(release)
+		session := &BillingSession{
+			relayInfo:     &relaycommon.RelayInfo{UserId: 1, TokenId: 1, TokenKey: "shutdown-refund-token"},
+			funding:       funding,
+			tokenConsumed: amount,
+		}
+		// The fork returns refund errors synchronously. Exercise shutdown while
+		// the request handler is still processing its refund.
+		done := make(chan error, 1)
+		go func() { done <- session.Refund(c) }()
+		select {
+		case <-funding.entered:
+		case <-ctx.Done():
+			t.Fatal("refund worker did not start")
+		}
+		return func() {
+			release()
+			require.NoError(t, <-done)
+			require.NoError(t, session.Refund(c)) // Duplicate call must not refund twice.
+		}
+	}
+
+	first := refund(50)
+	require.ErrorIs(t, WaitBillingRefunds(canceled), context.Canceled)
+	done := make(chan error, 1)
+	go func() { done <- WaitBillingRefunds(ctx) }()
+	late := refund(30) // A relay handler outlived the first wait.
+	first()
+	require.ErrorIs(t, WaitBillingRefunds(canceled), context.Canceled)
+	late()
+	require.NoError(t, <-done)
+	require.NoError(t, WaitBillingRefunds(canceled)) // Already idle.
+	last := refund(20)                               // Starts an independent drain after zero was reached.
+	require.ErrorIs(t, WaitBillingRefunds(canceled), context.Canceled)
+	last()
+	require.NoError(t, WaitBillingRefunds(ctx))
+	var user model.User
+	var token model.Token
+	require.NoError(t, model.DB.First(&user, 1).Error)
+	require.NoError(t, model.DB.First(&token, 1).Error)
+	assert.Equal(t, 1000, user.Quota)
+	assert.Equal(t, 1000, token.RemainQuota)
 }
 
 // ---------------------------------------------------------------------------
@@ -137,6 +212,20 @@ func seedChannel(t *testing.T, id int) {
 	t.Helper()
 	ch := &model.Channel{Id: id, Name: "test_channel", Key: "sk-test", Status: common.ChannelStatusEnabled}
 	require.NoError(t, model.DB.Create(ch).Error)
+}
+
+func seedChargedAccounting(t *testing.T, userID, channelID, tokenID, quota, requestCount int) {
+	t.Helper()
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", userID).Updates(map[string]any{
+		"used_quota":    quota,
+		"request_count": requestCount,
+	}).Error)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", channelID).
+		Update("used_quota", quota).Error)
+	if tokenID > 0 {
+		require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", tokenID).
+			Update("used_quota", quota).Error)
+	}
 }
 
 func makeTask(userId, channelId, quota, tokenId int, billingSource string, subscriptionId int) *model.Task {
@@ -555,6 +644,20 @@ func getUserQuota(t *testing.T, id int) int {
 	var user model.User
 	require.NoError(t, model.DB.Select("quota").Where("id = ?", id).First(&user).Error)
 	return user.Quota
+}
+
+func getUserUsageAccounting(t *testing.T, id int) (int, int) {
+	t.Helper()
+	var user model.User
+	require.NoError(t, model.DB.Select("used_quota", "request_count").Where("id = ?", id).First(&user).Error)
+	return user.UsedQuota, user.RequestCount
+}
+
+func getChannelUsedQuota(t *testing.T, id int) int64 {
+	t.Helper()
+	var channel model.Channel
+	require.NoError(t, model.DB.Select("used_quota").Where("id = ?", id).First(&channel).Error)
+	return channel.UsedQuota
 }
 
 func getTokenRemainQuota(t *testing.T, id int) int {

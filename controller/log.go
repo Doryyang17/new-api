@@ -257,10 +257,7 @@ func GetLogByKey(c *gin.Context) {
 	}
 	logs, err := model.GetLogByTokenId(tokenId)
 	if err != nil {
-		c.JSON(200, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		common.ApiError(c, err)
 		return
 	}
 	c.JSON(200, gin.H{
@@ -314,7 +311,6 @@ func GetLogsStat(c *gin.Context) {
 
 func GetLogsSelfStat(c *gin.Context) {
 	userId := c.GetInt("id")
-	username := c.GetString("username")
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
@@ -341,7 +337,7 @@ func GetLogsSelfStat(c *gin.Context) {
 	})
 	queryGroup.Go(func() error {
 		var err error
-		quotaNum, err = model.SumUsedQuotaWithRequestIds(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, requestId, upstreamRequestId)
+		quotaNum, err = model.SumUserUsedQuotaWithFilter(userId, startTimestamp, endTimestamp, model.LogFilter{ModelName: modelName, TokenName: tokenName, Channel: channel, Group: group, RequestId: requestId, UpstreamRequestId: upstreamRequestId})
 		return err
 	})
 	if err := queryGroup.Wait(); err != nil {

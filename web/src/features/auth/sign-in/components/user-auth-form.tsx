@@ -119,13 +119,10 @@ export function UserAuthForm({
       false) === true
   const {
     isTurnstileEnabled,
-    turnstileSiteKey,
-    turnstileToken,
-    turnstileResetKey,
-    handleTurnstileVerify,
-    handleTurnstileError,
-    resetTurnstile,
-    validateTurnstile,
+    turnstileReady,
+    turnstileWidgetKey,
+    turnstileProps,
+    consumeTurnstileToken,
   } = useTurnstile()
   const { handleLoginResult } = useAuthRedirect()
 
@@ -151,18 +148,11 @@ export function UserAuthForm({
   )
   const hasAlternativeLogin =
     passkeyLoginEnabled || hasWeChatLogin || hasOAuthLogin
-  const turnstileReady = !isTurnstileEnabled || Boolean(turnstileToken)
   const normalizedWeChatRegistrationCode = wechatRegistrationCode
     .trim()
     .toUpperCase()
 
-  useEffect(() => {
-    if (requiresLegalConsent) {
-      setAgreedToLegal(false)
-    } else {
-      setAgreedToLegal(true)
-    }
-  }, [requiresLegalConsent])
+  if (!requiresLegalConsent && agreedToLegal) setAgreedToLegal(false)
 
   useEffect(() => {
     detectPasskeySupport()
@@ -198,12 +188,8 @@ export function UserAuthForm({
       return
     }
 
-    if (!validateTurnstile()) return
-
-    const submittedTurnstileToken = turnstileToken
-    if (isTurnstileEnabled) {
-      resetTurnstile()
-    }
+    const submittedTurnstileToken = consumeTurnstileToken()
+    if (submittedTurnstileToken === null) return
 
     setIsLoading(true)
     try {
@@ -482,13 +468,7 @@ export function UserAuthForm({
         {/* Turnstile */}
         {isTurnstileEnabled && (
           <div className='mt-2'>
-            <Turnstile
-              siteKey={turnstileSiteKey}
-              onVerify={handleTurnstileVerify}
-              onExpire={resetTurnstile}
-              onError={handleTurnstileError}
-              resetKey={turnstileResetKey}
-            />
+            <Turnstile key={turnstileWidgetKey} {...turnstileProps} />
           </div>
         )}
 

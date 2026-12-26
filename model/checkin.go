@@ -134,6 +134,7 @@ func userCheckinWithTransaction(checkin *Checkin, bonus *CheckinBonus, userId in
 	if quotaAwarded > 0 {
 		go func() {
 			_ = cacheIncrUserQuota(userId, int64(quotaAwarded))
+			rearmWalletQuotaReminderIfRecovered(userId)
 		}()
 	}
 

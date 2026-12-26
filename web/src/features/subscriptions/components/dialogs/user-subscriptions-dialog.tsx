@@ -16,8 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from '@tanstack/react-query'
 import { Ban, Plus, RotateCcw, Trash2 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -50,7 +51,10 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { formatQuota } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
-import { getServerMessage } from '@/lib/server-error-message'
+import {
+  getServerMessage,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 
 import {
   getAdminPlans,
@@ -61,7 +65,7 @@ import {
   resetUserSubscriptionsByPlan,
 } from '../../api'
 import { formatTimestamp } from '../../lib'
-import type { PlanRecord, UserSubscriptionRecord } from '../../types'
+import type { UserSubscriptionRecord } from '../../types'
 
 interface Props {
   open: boolean
@@ -107,10 +111,31 @@ function SubscriptionStatusBadge(props: {
 
 export function UserSubscriptionsDialog(props: Props) {
   const { t } = useTranslation()
-  const [loading, setLoading] = useState(false)
   const [creating, setCreating] = useState(false)
-  const [plans, setPlans] = useState<PlanRecord[]>([])
-  const [subs, setSubs] = useState<UserSubscriptionRecord[]>([])
+  const activeUserId = props.open ? props.user?.id : undefined
+  const {
+    data,
+    isFetching: loading,
+    refetch: loadData,
+  } = useQuery({
+    queryKey: ['admin-user-subscriptions', activeUserId],
+    enabled: Boolean(activeUserId),
+    gcTime: 0,
+    staleTime: 0,
+    queryFn: async () => {
+      if (!activeUserId) throw new Error(t('Invalid user ID'))
+      const [plansRes, subsRes] = await Promise.all([
+        getAdminPlans(),
+        getUserSubscriptions(activeUserId),
+      ])
+      return {
+        plans: requireServerSuccess(plansRes).data || [],
+        subs: requireServerSuccess(subsRes).data || [],
+      }
+    },
+  })
+  const plans = data?.plans
+  const subs = data?.subs
   const [selectedPlanId, setSelectedPlanId] = useState<string>('')
   const [resetting, setResetting] = useState(false)
   const [advanceResetTime, setAdvanceResetTime] = useState(true)
@@ -125,44 +150,19 @@ export function UserSubscriptionsDialog(props: Props) {
 
   const planTitleMap = useMemo(() => {
     const map = new Map<number, string>()
-    plans.forEach((p) => {
+    plans?.forEach((p) => {
       if (p.plan.id) map.set(p.plan.id, p.plan.title || `#${p.plan.id}`)
     })
     return map
   }, [plans])
 
-  const loadData = useCallback(async () => {
-    if (!props.user?.id) return
-    setLoading(true)
-    try {
-      const [plansRes, subsRes] = await Promise.all([
-        getAdminPlans(),
-        getUserSubscriptions(props.user.id),
-      ])
-      if (plansRes.success) {
-        setPlans(plansRes.data || [])
-      } else {
-        handleServerError(plansRes)
-      }
-      if (subsRes.success) {
-        setSubs(subsRes.data || [])
-      } else {
-        handleServerError(subsRes)
-      }
-    } catch (error) {
-      handleServerError(error, t('Loading failed'))
-    } finally {
-      setLoading(false)
-    }
-  }, [props.user?.id, t])
-
-  useEffect(() => {
-    if (props.open && props.user?.id) {
-      setSelectedPlanId('')
-      loadData()
-    }
-  }, [props.open, props.user?.id, loadData])
-
+  const [previousUserId, setPreviousUserId] = useState(activeUserId)
+  if (previousUserId !== activeUserId) {
+    setPreviousUserId(activeUserId)
+    setSelectedPlanId('')
+    setConfirmAction(null)
+    setResetAction(null)
+  }
   const handleCreate = async () => {
     if (!props.user?.id || !selectedPlanId) {
       toast.error(t('Please select a subscription plan'))
@@ -258,7 +258,7 @@ export function UserSubscriptionsDialog(props: Props) {
           <div className={sideDrawerFormClassName()}>
             <div className='flex gap-2'>
               <Combobox
-                options={plans.map((p) => ({
+                options={(plans ?? []).map((p) => ({
                   value: String(p.plan.id),
                   label: `${p.plan.title} ($${Number(p.plan.price_amount || 0).toFixed(2)})`,
                 }))}
@@ -277,7 +277,8 @@ export function UserSubscriptionsDialog(props: Props) {
             </div>
 
             <StaticDataTable
-              data={loading ? [] : subs}
+              className='shrink-0'
+              data={loading ? [] : (subs ?? [])}
               getRowKey={(record) => record.subscription.id}
               emptyClassName={loading ? 'py-8' : 'text-muted-foreground py-8'}
               emptyContent={

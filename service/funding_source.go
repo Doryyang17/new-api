@@ -19,8 +19,8 @@ type FundingSource interface {
 	Source() string
 	// PreConsume 从该资金来源预扣 amount 额度
 	PreConsume(amount int) error
-	// Settle 根据差额调整资金来源（正数补扣，负数退还）
-	Settle(delta int) error
+	// Settle 在同一事务内调整资金来源和令牌（正数补扣，负数退还）
+	Settle(delta int, token *model.SettlementToken) error
 	// Refund 退还所有预扣费
 	Refund() error
 	// Reserve 为流式/异步请求追加预扣。
@@ -64,18 +64,8 @@ func (w *WalletFunding) PreConsume(amount int) error {
 	return nil
 }
 
-func (w *WalletFunding) Settle(delta int) error {
-	if delta == 0 {
-		return nil
-	}
-	if delta > 0 {
-		if err := model.DecreaseUserQuota(w.userId, delta, false); err != nil {
-			return err
-		}
-		w.consumed += delta
-		return nil
-	}
-	if err := model.IncreaseUserQuota(w.userId, -delta, false); err != nil {
+func (w *WalletFunding) Settle(delta int, token *model.SettlementToken) error {
+	if err := model.SettleWalletQuota(w.userId, delta, token); err != nil {
 		return err
 	}
 	w.consumed += delta
@@ -176,20 +166,15 @@ func (s *SubscriptionFunding) applyPreConsumeResult(res *model.SubscriptionPreCo
 	return nil
 }
 
-func (s *SubscriptionFunding) Settle(delta int) error {
+func (s *SubscriptionFunding) Settle(delta int, token *model.SettlementToken) error {
 	if delta == 0 {
 		return nil
 	}
-	if s.subscriptionId == 0 {
-		if delta < 0 {
-			return fmt.Errorf("subscription is not initialized")
-		}
-		return s.PreConsume(delta)
-	}
-	if err := model.PostConsumeUserSubscriptionDelta(s.subscriptionId, int64(delta)); err != nil {
+	applied, err := model.SettleSubscriptionQuota(s.subscriptionId, int64(delta), token)
+	if err != nil {
 		return err
 	}
-	s.postDelta += int64(delta)
+	s.postDelta += applied
 	return nil
 }
 
@@ -407,6 +392,7 @@ func (f *CheckinBonusFunding) Reserve(amount int) error {
 			if err := wallet.Reserve(baseAmount); err != nil {
 				return err
 			}
+			f.baseOnlyLocked = true
 		} else {
 			wallet.consumed += baseAmount
 			f.combinedTracked = true
@@ -441,6 +427,7 @@ func (f *CheckinBonusFunding) Reserve(amount int) error {
 			if err := subscription.Reserve(baseAmount); err != nil {
 				return err
 			}
+			f.baseOnlyLocked = true
 		} else {
 			f.combinedTracked = true
 			if result != nil && !wasInitialized {
@@ -533,90 +520,34 @@ func (f *CheckinBonusFunding) RollbackReserve(amount int) error {
 	return nil
 }
 
-func (f *CheckinBonusFunding) Settle(delta int) error {
-	if f.baseOnlyLocked {
-		if err := f.base.Settle(delta); err != nil {
-			return err
-		}
-		f.baseConsumed += delta
-		return nil
-	}
+func (f *CheckinBonusFunding) Settle(delta int, token *model.SettlementToken) error {
 	if f.combinedTracked {
-		if delta > 0 {
-			var bonus, baseDelta int
-			var tracked bool
-			var err error
-			switch base := f.base.(type) {
-			case *WalletFunding:
-				bonus, baseDelta, tracked, err = model.ReserveCheckinBonusWallet(
-					f.userId, f.requestId, delta, time.Now(), common.NodeName,
-					common.StartTime, checkinBonusProcessId, f.tokenId, false,
-				)
-			case *SubscriptionFunding:
-				var result *model.SubscriptionPreConsumeResult
-				bonus, baseDelta, tracked, result, err = model.ReserveCheckinBonusSubscription(
-					f.userId, f.requestId, base.modelName, delta, time.Now(), common.NodeName,
-					common.StartTime, checkinBonusProcessId, f.tokenId,
-				)
-				if err == nil && result != nil {
-					err = base.applyPreConsumeResult(result)
-				}
-			default:
-				return errors.New("unsupported tracked check-in bonus funding source")
-			}
-			if err != nil {
-				return err
-			}
-			if !tracked {
-				return errors.New("tracked check-in bonus funding settlement disappeared")
-			}
-			f.bonusConsumed += bonus
-			f.baseConsumed += baseDelta
-		} else if delta < 0 {
-			refund := -delta
-			baseRefund := min(refund, f.baseConsumed)
-			f.baseConsumed -= baseRefund
-			refund -= baseRefund
-			bonusRefund := min(refund, f.bonusConsumed)
-			f.bonusConsumed -= bonusRefund
-		}
-		handled, err := model.SettleCheckinBonusFundingUsage(
-			f.requestId,
-			f.bonusConsumed,
-			f.baseConsumed,
-			time.Now(),
-		)
+		// Even an exact reservation must transition the bonus ledger to settled.
+		result, err := model.SettleReservedCheckinBonus(f.requestId, delta, token, time.Now())
 		if err != nil {
 			return err
 		}
-		if !handled {
-			return errors.New("tracked check-in bonus funding settlement is missing")
-		}
+		f.bonusConsumed = result.BonusConsumed
+		f.baseConsumed = result.OriginalConsumed
 		switch base := f.base.(type) {
 		case *WalletFunding:
 			base.consumed = f.baseConsumed
 		case *SubscriptionFunding:
-			preSettled := base.preConsumed + base.reserved
-			base.postDelta = int64(f.baseConsumed) - preSettled
+			if result.Subscription != nil {
+				if err := base.applyPreConsumeResult(result.Subscription); err != nil {
+					return err
+				}
+			}
+			base.postDelta = int64(f.baseConsumed) - base.preConsumed - base.reserved
 		}
 		return nil
 	}
-
-	// Trusted wallet requests skip pre-consumption entirely. If a bonus is
-	// available at settlement time, commit the complete bonus/wallet split and
-	// its audit ledger in one transaction instead of leaving an unowned bonus
-	// reservation between separate database operations.
-	if delta > 0 && f.bonusConsumed == 0 && f.baseConsumed == 0 && f.base.CurrentConsumed() == 0 {
+	if delta == 0 {
+		return nil
+	}
+	if !f.baseOnlyLocked && delta > 0 {
 		if wallet, ok := f.base.(*WalletFunding); ok {
-			bonus, baseDelta, tracked, err := model.SettleCheckinBonusWalletCharge(
-				f.userId,
-				f.requestId,
-				delta,
-				time.Now(),
-				common.NodeName,
-				common.StartTime,
-				checkinBonusProcessId,
-			)
+			bonus, baseDelta, tracked, err := model.SettleCheckinBonusWalletCharge(f.userId, f.requestId, delta, time.Now(), common.NodeName, common.StartTime, checkinBonusProcessId, token)
 			if err != nil {
 				return err
 			}
@@ -627,45 +558,13 @@ func (f *CheckinBonusFunding) Settle(delta int) error {
 				wallet.consumed = baseDelta
 				return nil
 			}
-			// The atomic check found no active bonus. Commit the postpaid wallet
-			// charge directly instead of performing a second bonus lookup that
-			// could reintroduce a split transaction if a bonus appears meanwhile.
-			if err := wallet.Settle(delta); err != nil {
-				return err
-			}
-			f.baseConsumed = delta
-			return nil
 		}
 	}
-
-	if delta > 0 {
-		bonus, err := model.ReserveCheckinBonus(f.userId, f.requestId, delta, time.Now())
-		if err != nil {
-			return err
-		}
-		baseDelta := delta - bonus
-		if err := f.base.Settle(baseDelta); err != nil {
-			if rollbackErr := model.ReleaseCheckinBonusReservation(f.requestId, bonus, time.Now()); rollbackErr != nil {
-				return fmt.Errorf("%w; check-in bonus settlement rollback failed: %v", err, rollbackErr)
-			}
-			return err
-		}
-		f.bonusConsumed += bonus
-		f.baseConsumed += baseDelta
-	} else if delta < 0 {
-		refund := -delta
-		baseRefund := min(refund, f.baseConsumed)
-		if baseRefund > 0 {
-			if err := f.base.Settle(-baseRefund); err != nil {
-				return err
-			}
-			f.baseConsumed -= baseRefund
-			refund -= baseRefund
-		}
-		bonusRefund := min(refund, f.bonusConsumed)
-		f.bonusConsumed -= bonusRefund
+	if err := f.base.Settle(delta, token); err != nil {
+		return err
 	}
-	return model.SettleCheckinBonusUsage(f.requestId, f.bonusConsumed, time.Now())
+	f.baseConsumed = f.base.CurrentConsumed()
+	return nil
 }
 
 func (f *CheckinBonusFunding) Refund() error {

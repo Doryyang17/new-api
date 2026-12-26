@@ -237,15 +237,11 @@ function OAuthCallback() {
     useState(false)
   const {
     isTurnstileEnabled,
-    turnstileSiteKey,
-    turnstileToken,
-    turnstileResetKey,
-    handleTurnstileVerify,
-    handleTurnstileError,
-    resetTurnstile,
-    validateTurnstile,
+    turnstileReady,
+    turnstileWidgetKey,
+    turnstileProps,
+    consumeTurnstileToken,
   } = useTurnstile()
-  const turnstileReady = !isTurnstileEnabled || Boolean(turnstileToken)
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -447,7 +443,8 @@ function OAuthCallback() {
       return
     }
     setRegistrationCodeError('')
-    if (!validateTurnstile()) return
+    const turnstileToken = consumeTurnstileToken()
+    if (turnstileToken === null) return
     setIsCompletingRegistration(true)
     try {
       const response = await completeOAuthRegistration(provider, {
@@ -465,10 +462,8 @@ function OAuthCallback() {
         toast.success(i18next.t('Signed in successfully!'))
         return
       }
-      resetTurnstile()
       toast.error(response.message || t('OAuth registration failed'))
     } catch (error: unknown) {
-      resetTurnstile()
       const responseMessage = (
         error as { response?: { data?: { message?: string } } }
       ).response?.data?.message
@@ -542,13 +537,7 @@ function OAuthCallback() {
               )}
             </div>
             {isTurnstileEnabled ? (
-              <Turnstile
-                siteKey={turnstileSiteKey}
-                onVerify={handleTurnstileVerify}
-                onExpire={resetTurnstile}
-                onError={handleTurnstileError}
-                resetKey={turnstileResetKey}
-              />
+              <Turnstile key={turnstileWidgetKey} {...turnstileProps} />
             ) : null}
             <Button
               type='submit'

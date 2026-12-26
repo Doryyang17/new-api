@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import type { ColumnDef } from '@tanstack/react-table'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -64,6 +64,9 @@ const logTypeRowTint: Record<number, string> = {
   [LOG_TYPE_ENUM.ERROR]: 'bg-rose-50/40 dark:bg-rose-950/20',
   [LOG_TYPE_ENUM.REFUND]: 'bg-blue-50/30 dark:bg-blue-950/15',
 }
+
+// A no-output upstream failure is tinted apart from ordinary errors.
+const emptyFailureRowTint = 'bg-amber-50 dark:bg-amber-950/30'
 
 // Warning tint for logs where a quota conversion saturated (admin-only marker).
 // Takes precedence over the per-type tint since it flags a billing anomaly.
@@ -181,20 +184,18 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     () => JSON.stringify([isAdmin, pagination.pageSize, commonFilterParams]),
     [commonFilterParams, isAdmin, pagination.pageSize]
   )
-  const cursorMapRef = useRef<
-    Map<
-      number,
-      { createdAt: number; id?: number; requestId?: string; rowId?: string }
-    >
-  >(new Map())
-  const cursorKeyRef = useRef(cursorKey)
-  if (cursorKeyRef.current !== cursorKey) {
-    cursorMapRef.current.clear()
-    cursorKeyRef.current = cursorKey
+  type PageCursor = {
+    createdAt: number
+    id?: number
+    requestId?: string
+    rowId?: string
   }
+  const cursors = useMemo(
+    () => ({ key: cursorKey, pages: new Map<number, PageCursor>() }),
+    [cursorKey]
+  )
   const page = pagination.pageIndex + 1
-  const cursor =
-    isCommon && page > 1 ? cursorMapRef.current.get(page) : undefined
+  const cursor = isCommon && page > 1 ? cursors.pages.get(page) : undefined
   const commonListParams = useMemo(
     () => ({
       ...commonFilterParams,
@@ -319,22 +320,22 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
   useEffect(() => {
     if (!isCommon || isPlaceholderData) return
     const nextPage = page + 1
-    for (const cachedPage of cursorMapRef.current.keys()) {
+    for (const cachedPage of cursors.pages.keys()) {
       if (cachedPage >= nextPage) {
-        cursorMapRef.current.delete(cachedPage)
+        cursors.pages.delete(cachedPage)
       }
     }
     if (!data?.items?.length) return
     const last = data.items.at(-1) as Partial<UsageLog> | undefined
     if (!last || !last.created_at) return
     if (data.items.length < pagination.pageSize) return
-    cursorMapRef.current.set(nextPage, {
+    cursors.pages.set(nextPage, {
       createdAt: last.created_at,
       id: last.cursor_id,
       requestId: last.request_id,
       rowId: last.row_id,
     })
-  }, [data, isCommon, isPlaceholderData, page, pagination.pageSize])
+  }, [cursors, data, isCommon, isPlaceholderData, page, pagination.pageSize])
 
   const currentStatsTotal =
     !statsIsError && !statsIsPlaceholderData && statsData
@@ -414,11 +415,14 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
           | undefined
         let tintClass =
           isCommon && logType != null ? (logTypeRowTint[logType] ?? '') : ''
-        if (isCommon && isAdmin) {
+        if (isCommon) {
           const other = parseLogOther(
             ((row.original as Record<string, unknown>).other as string) ?? ''
           )
-          if (other?.admin_info?.quota_saturation) {
+          if (other?.empty_failure) {
+            tintClass = emptyFailureRowTint
+          }
+          if (isAdmin && other?.admin_info?.quota_saturation) {
             tintClass = quotaSaturationRowTint
           }
         }

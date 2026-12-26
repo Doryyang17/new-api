@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -260,6 +261,10 @@ func (r *GeneralOpenAIRequest) GetTokenCountMeta() *types.TokenCountMeta {
 				texts = append(texts, string(toolCall.Custom))
 				continue
 			}
+			if len(toolCall.raw) > 0 {
+				texts = append(texts, string(toolCall.raw))
+				continue
+			}
 			texts = append(texts, toolCall.Function.Name, toolCall.Function.Arguments)
 		}
 	}
@@ -272,6 +277,10 @@ func (r *GeneralOpenAIRequest) GetTokenCountMeta() *types.TokenCountMeta {
 		tokenCountMeta.ToolsCount++
 		if len(tool.Custom) > 0 {
 			texts = append(texts, string(tool.Custom))
+			continue
+		}
+		if len(tool.raw) > 0 {
+			texts = append(texts, string(tool.raw))
 			continue
 		}
 		texts = append(texts, tool.Function.Name)
@@ -321,11 +330,12 @@ func IsOpenAIGPT5Model(modelName string) bool {
 
 // OpenAIChatCapabilities describes independent Chat Completions compatibility rules.
 type OpenAIChatCapabilities struct {
-	UseMaxCompletionTokens bool
-	UseDeveloperRole       bool
-	SupportsTemperature    bool
-	SupportsTopP           bool
-	SupportsLogProbs       bool // Also governs top_logprobs.
+	UseMaxCompletionTokens         bool
+	UseDeveloperRole               bool
+	SupportsTemperature            bool
+	SupportsTopP                   bool
+	SupportsLogProbs               bool // Also governs top_logprobs.
+	SupportsPromptCacheBreakpoints bool
 }
 
 // GetOpenAIChatCapabilities uses the mapped model and resolved reasoning effort.
@@ -348,11 +358,17 @@ func GetOpenAIChatCapabilities(modelName, reasoningEffort string) OpenAIChatCapa
 	isGPT6SolLuna := isOpenAIModelSnapshot(modelName, "gpt-6-sol") || isOpenAIModelSnapshot(modelName, "gpt-6-luna")
 	isGPT61Terra := isOpenAIModelSnapshot(modelName, "gpt-6.1-terra")
 	isGPT62 := isOpenAIModelSnapshot(modelName, "gpt-6.2-astra") || isOpenAIModelSnapshot(modelName, "gpt-6.2-sol")
-	if !isGPT5Model && !isGPT6SolLuna && !isGPT61Terra && !isGPT62 && !isOpenAIModelSnapshot(modelName, "gpt-6-astra") && !isOpenAIModelSnapshot(modelName, "gpt-6.1-sol") {
+	if !isGPT5Model && !isGPT6SolLuna && !isGPT61Terra && !isGPT62 && !isOpenAIModelSnapshot(modelName, "gpt-6-astra") && !isOpenAIModelSnapshot(modelName, "gpt-6.1-sol") && !isOpenAIModelSnapshot(modelName, "gpt-6.3-astra") {
 		return capabilities
 	}
 	capabilities.UseMaxCompletionTokens = true
 	capabilities.UseDeveloperRole = true
+	// Only recognized GPT-6 models reach this point. Limit GPT-5 to the
+	// supported 5.6 variants and dated snapshots.
+	capabilities.SupportsPromptCacheBreakpoints = !isGPT5Model || slices.ContainsFunc(
+		[]string{"gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.6-pro"},
+		func(base string) bool { return isOpenAIModelSnapshot(modelName, base) },
+	)
 
 	// These standard GPT-5 models default to none and support sampling only
 	// without reasoning. Named variants (pro, codex, chat-latest, etc.) do not
@@ -367,6 +383,7 @@ func GetOpenAIChatCapabilities(modelName, reasoningEffort string) OpenAIChatCapa
 	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.1-sol
 	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.1-terra
 	// https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra
+	// https://developers.openai.com/api/docs/models/gpt-6.3-astra
 	supportsSampling := false
 	if reasoningEffort == "" || reasoningEffort == "none" {
 		supportsSampling = isGPT6SolLuna || (isGPT61Terra && reasoningEffort == "none")
@@ -417,16 +434,64 @@ type ToolCallRequest struct {
 	Type     string          `json:"type"`
 	Function FunctionRequest `json:"function"`
 	Custom   json.RawMessage `json:"custom,omitempty"`
+	// Read the Claude extension for conversion only. Strict Chat endpoints do not accept it.
+	CacheControl json.RawMessage `json:"-"`
 	// Native is a complete vendor tool object sent instead of the fields
 	// above. Function has no omitempty, so a non-function tool would
 	// otherwise carry "function":{"name":""}, which vendor schemas with
 	// additionalProperties:false reject. Never read from client JSON.
 	Native json.RawMessage `json:"-"`
+	raw    json.RawMessage
+}
+
+func (t *ToolCallRequest) UnmarshalJSON(data []byte) error {
+	type alias ToolCallRequest
+	var wire struct {
+		alias
+		CacheControl json.RawMessage `json:"cache_control"`
+	}
+	if err := kitutil.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	decoded := wire.alias
+	decoded.CacheControl = wire.CacheControl
+	if decoded.Type != "" && decoded.Type != "function" {
+		var keys map[string]json.RawMessage
+		if err := kitutil.Unmarshal(data, &keys); err == nil {
+			for k := range keys {
+				if k != "id" && k != "type" && k != "function" && k != "custom" {
+					decoded.raw = append(json.RawMessage(nil), data...)
+					break
+				}
+			}
+		}
+	}
+	*t = ToolCallRequest(decoded)
+	return nil
 }
 
 func (t ToolCallRequest) MarshalJSON() ([]byte, error) {
 	if len(t.Native) > 0 {
 		return t.Native, nil
+	}
+	if len(t.raw) > 0 {
+		return t.raw, nil
+	}
+	if t.Type != "" && t.Type != "function" &&
+		t.Function.Name == "" &&
+		t.Function.Description == "" &&
+		len(t.Function.Parameters) == 0 &&
+		t.Function.Arguments == "" &&
+		t.Function.Strict == nil {
+		return kitutil.Marshal(struct {
+			ID     string          `json:"id,omitempty"`
+			Type   string          `json:"type"`
+			Custom json.RawMessage `json:"custom,omitempty"`
+		}{
+			ID:     t.ID,
+			Type:   t.Type,
+			Custom: t.Custom,
+		})
 	}
 	type Alias ToolCallRequest
 	return kitutil.Marshal((*Alias)(&t))
@@ -514,14 +579,14 @@ type Message struct {
 }
 
 type MediaContent struct {
-	Type       string `json:"type"`
-	Text       string `json:"text,omitempty"`
-	ImageUrl   any    `json:"image_url,omitempty"`
-	InputAudio any    `json:"input_audio,omitempty"`
-	File       any    `json:"file,omitempty"`
-	VideoUrl   any    `json:"video_url,omitempty"`
-	// OpenRouter Params
-	CacheControl json.RawMessage `json:"cache_control,omitempty"`
+	Type                  string          `json:"type"`
+	Text                  string          `json:"text,omitempty"`
+	ImageUrl              any             `json:"image_url,omitempty"`
+	InputAudio            any             `json:"input_audio,omitempty"`
+	File                  any             `json:"file,omitempty"`
+	VideoUrl              any             `json:"video_url,omitempty"`
+	CacheControl          json.RawMessage `json:"cache_control,omitempty"`
+	PromptCacheBreakpoint json.RawMessage `json:"prompt_cache_breakpoint,omitempty"`
 }
 
 func (m *MediaContent) GetImageMedia() *MessageImageUrl {
@@ -790,7 +855,7 @@ func (m *Message) ParseContent() []MediaContent {
 		if !ok {
 			continue
 		}
-
+		start := len(contentList)
 		switch contentType {
 		case ContentTypeText:
 			if text, ok := contentItem["text"].(string); ok {
@@ -871,6 +936,15 @@ func (m *Message) ParseContent() []MediaContent {
 					},
 				})
 			}
+		}
+		if len(contentList) == start {
+			continue
+		}
+		if hint := contentItem["cache_control"]; hint != nil {
+			contentList[start].CacheControl, _ = kitutil.Marshal(hint)
+		}
+		if point := contentItem["prompt_cache_breakpoint"]; point != nil {
+			contentList[start].PromptCacheBreakpoint, _ = kitutil.Marshal(point)
 		}
 	}
 

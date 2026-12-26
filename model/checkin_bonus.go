@@ -370,7 +370,7 @@ func ConsumeCheckinBonusFunding(params CheckinBonusImmediateChargeParams) (*Chec
 
 	nowUnix := params.Now.Unix()
 	result := &CheckinBonusImmediateChargeResult{SubscriptionId: params.SubscriptionId}
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	err := settlementTransaction(func(tx *gorm.DB) error {
 		usage, bonusConsumed, reserveErr := reserveCheckinBonusTx(
 			tx, params.UserId, params.RequestId, params.Amount, nowUnix,
 		)
@@ -601,12 +601,13 @@ func SettleCheckinBonusWalletCharge(
 	ownerNode string,
 	ownerStartedAt int64,
 	ownerInstanceId string,
+	token *SettlementToken,
 ) (bonusConsumed int, walletConsumed int, tracked bool, err error) {
 	if amount <= 0 {
 		return 0, 0, false, nil
 	}
 	nowUnix := now.Unix()
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	err = settlementTransaction(func(tx *gorm.DB) error {
 		usage, reserved, reserveErr := reserveCheckinBonusTx(tx, userId, requestId, amount, nowUnix)
 		if reserveErr != nil {
 			return reserveErr
@@ -634,6 +635,12 @@ func SettleCheckinBonusWalletCharge(
 			}
 		}
 
+		if token != nil {
+			if err := applyTokenQuotaDelta(tx.Unscoped(), token.ID, -amount); err != nil {
+				return err
+			}
+			usage.TokenId, usage.TokenReservedAmount, usage.TokenConsumedAmount = token.ID, amount, amount
+		}
 		usage.OriginalFundingSource = CheckinBonusOriginalFundingWallet
 		usage.OriginalFundingId = 0
 		usage.OriginalReservedAmount += walletConsumed
@@ -645,6 +652,7 @@ func SettleCheckinBonusWalletCharge(
 		usage.Status = CheckinBonusUsageStatusSettled
 		usage.UpdatedAt = nowUnix
 		return tx.Model(usage).Updates(map[string]interface{}{
+			"token_id": usage.TokenId, "token_reserved_amount": usage.TokenReservedAmount, "token_consumed_amount": usage.TokenConsumedAmount,
 			"consumed_amount":          usage.ConsumedAmount,
 			"original_funding_source":  usage.OriginalFundingSource,
 			"original_funding_id":      usage.OriginalFundingId,
@@ -664,6 +672,7 @@ func SettleCheckinBonusWalletCharge(
 		return 0, amount, false, nil
 	}
 	syncCheckinBonusWalletQuotaCache(userId, -walletConsumed)
+	syncBonusTokenDelta(token, amount)
 	return bonusConsumed, walletConsumed, true, nil
 }
 
@@ -947,6 +956,31 @@ func SettleCheckinBonusUsage(requestId string, consumed int, now time.Time) erro
 	})
 }
 
+type BonusSettlement struct {
+	BonusConsumed, OriginalConsumed int
+	Subscription                    *SubscriptionPreConsumeResult
+}
+
+func syncBonusTokenDelta(token *SettlementToken, delta int) {
+	if token == nil || delta == 0 || !common.RedisEnabled {
+		return
+	}
+	if _, err := cacheApplyTokenQuotaDelta(token.ID, token.Key, -int64(delta)); err != nil {
+		common.SysError(common.LogText("failed to sync settlement for token %d: %s", token.ID, err))
+	}
+}
+
+// SettleReservedCheckinBonus commits the final split and the token delta in
+// one transaction. On a failed write the original reservation remains intact.
+func SettleReservedCheckinBonus(requestId string, delta int, token *SettlementToken, now time.Time) (BonusSettlement, error) {
+	result := BonusSettlement{}
+	handled, err := settleBonusUsage(requestId, &result, &delta, token, now)
+	if err == nil && !handled {
+		err = errors.New("tracked check-in bonus funding settlement is missing")
+	}
+	return result, err
+}
+
 // SettleCheckinBonusFundingUsage atomically finalizes the bonus/original split.
 // handled is false when the request never used a check-in bonus ledger.
 func SettleCheckinBonusFundingUsage(
@@ -955,6 +989,11 @@ func SettleCheckinBonusFundingUsage(
 	walletConsumed int,
 	now time.Time,
 ) (handled bool, err error) {
+	return settleBonusUsage(requestId, &BonusSettlement{BonusConsumed: bonusConsumed, OriginalConsumed: walletConsumed}, nil, nil, now)
+}
+
+func settleBonusUsage(requestId string, result *BonusSettlement, delta *int, token *SettlementToken, now time.Time) (handled bool, err error) {
+	bonusConsumed, walletConsumed := result.BonusConsumed, result.OriginalConsumed
 	if requestId == "" {
 		return false, nil
 	}
@@ -964,7 +1003,8 @@ func SettleCheckinBonusFundingUsage(
 	nowUnix := now.Unix()
 	userId := 0
 	walletQuotaDelta := 0
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	tokenDelta := 0
+	err = settlementTransaction(func(tx *gorm.DB) error {
 		var usage CheckinBonusUsage
 		if findErr := lockForUpdate(tx).Where("request_id = ?", requestId).First(&usage).Error; findErr != nil {
 			if errors.Is(findErr, gorm.ErrRecordNotFound) {
@@ -977,6 +1017,37 @@ func SettleCheckinBonusFundingUsage(
 			return nil
 		}
 		handled = true
+		if delta != nil {
+			if usage.Status != CheckinBonusUsageStatusReserved {
+				return errors.New("check-in bonus is not reserved")
+			}
+			if (usage.TokenId > 0 && token == nil) || (token != nil && (token.ID <= 0 || token.ID != usage.TokenId)) {
+				return errors.New("check-in bonus settlement token mismatch")
+			}
+			if *delta < -common.MaxQuota || *delta > common.MaxQuota {
+				return errors.New("invalid bonus settlement delta")
+			}
+			bonusConsumed, walletConsumed = usage.ReservedAmount, usage.OriginalReservedAmount
+			if *delta > 0 {
+				_, extra, err := reserveCheckinBonusTx(tx, usage.UserId, requestId, *delta, nowUnix)
+				if err != nil {
+					return err
+				}
+				usage.ReservedAmount += extra
+				bonusConsumed += extra
+				walletConsumed += *delta - extra
+			} else {
+				baseRefund := min(walletConsumed, -*delta)
+				walletConsumed -= baseRefund
+				bonusConsumed += *delta + baseRefund
+				if bonusConsumed < 0 {
+					return errors.New("refund exceeds bonus reservation")
+				}
+			}
+			if token != nil {
+				tokenDelta = *delta
+			}
+		}
 		if usage.Status == CheckinBonusUsageStatusSettled &&
 			usage.ConsumedAmount == bonusConsumed &&
 			usage.OriginalConsumedAmount == walletConsumed {
@@ -988,7 +1059,7 @@ func SettleCheckinBonusFundingUsage(
 		tokenConsumed := 0
 		if usage.TokenId > 0 {
 			tokenConsumed = bonusConsumed + walletConsumed
-			if tokenConsumed > usage.TokenReservedAmount {
+			if tokenConsumed > usage.TokenReservedAmount+max(tokenDelta, 0) {
 				return errors.New("check-in bonus token settlement exceeds reserved amount")
 			}
 		}
@@ -1018,15 +1089,31 @@ func SettleCheckinBonusFundingUsage(
 					return updateErr
 				}
 			case CheckinBonusOriginalFundingSubscription:
-				if usage.OriginalFundingId <= 0 {
-					return errors.New("subscription id is missing for check-in bonus settlement")
-				}
-				if updateErr := postConsumeUserSubscriptionDeltaTx(tx, usage.OriginalFundingId, int64(walletDelta)); updateErr != nil {
-					return updateErr
+				if usage.OriginalFundingId <= 0 && delta != nil && walletDelta > 0 {
+					sub, err := preConsumeUserSubscriptionTx(tx, requestId, usage.UserId, "", 0, int64(walletDelta), nowUnix)
+					if err != nil {
+						return err
+					}
+					usage.OriginalFundingId = sub.UserSubscriptionId
+					result.Subscription = sub
+				} else if delta != nil && walletDelta > 0 {
+					applied, err := settleSubscriptionDeltaTx(tx, usage.OriginalFundingId, int64(walletDelta))
+					if err != nil {
+						return err
+					}
+					walletConsumed = usage.OriginalReservedAmount + int(applied)
+				} else if err := postConsumeUserSubscriptionDeltaTx(tx, usage.OriginalFundingId, int64(walletDelta)); err != nil {
+					return err
 				}
 			}
 		}
 
+		if tokenDelta != 0 {
+			if err := applyTokenQuotaDelta(tx.Unscoped(), token.ID, -tokenDelta); err != nil {
+				return err
+			}
+		}
+		result.BonusConsumed, result.OriginalConsumed = bonusConsumed, walletConsumed
 		userId = usage.UserId
 		if usage.OriginalFundingSource == CheckinBonusOriginalFundingWallet {
 			walletQuotaDelta = -walletDelta
@@ -1035,7 +1122,10 @@ func SettleCheckinBonusFundingUsage(
 			Update("status", "settled").Error; updateErr != nil {
 			return updateErr
 		}
-		return tx.Model(&usage).Updates(map[string]interface{}{
+		return tx.Model(&usage).Updates(map[string]any{
+			"original_funding_id":      usage.OriginalFundingId,
+			"original_reserved_amount": max(usage.OriginalReservedAmount, walletConsumed),
+			"token_reserved_amount":    max(usage.TokenReservedAmount, tokenConsumed),
 			"consumed_amount":          bonusConsumed,
 			"original_consumed_amount": walletConsumed,
 			"token_consumed_amount":    tokenConsumed,
@@ -1045,6 +1135,7 @@ func SettleCheckinBonusFundingUsage(
 	})
 	if err == nil && handled {
 		syncCheckinBonusWalletQuotaCache(userId, walletQuotaDelta)
+		syncBonusTokenDelta(token, tokenDelta)
 	}
 	return handled, err
 }

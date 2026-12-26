@@ -1,9 +1,13 @@
 package model
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -175,7 +179,7 @@ func TestLogQuotaDataSplitsRowsByUseGroupTokenChannelAndNode(t *testing.T) {
 		TokenUsed: 10,
 	})
 
-	SaveQuotaDataCache()
+	saveQuotaDataCache(t.Context())
 
 	var rows []QuotaData
 	require.NoError(t, DB.Order("quota DESC").Find(&rows).Error)
@@ -217,11 +221,56 @@ func TestLogQuotaDataSkipCountKeepsTokenUsed(t *testing.T) {
 		SkipCount: true,
 	})
 
-	SaveQuotaDataCache()
+	saveQuotaDataCache(t.Context())
 
 	var row QuotaData
 	require.NoError(t, DB.First(&row).Error)
 	require.Equal(t, 1, row.Count)
 	require.Equal(t, 100, row.Quota)
 	require.Equal(t, 60, row.TokenUsed)
+}
+
+func TestDashboardShutdownDuringPeriodicSave(t *testing.T) {
+	truncateTables(t)
+	enabled, interval := common.DataExportEnabled, common.DataExportInterval
+	common.DataExportEnabled, common.DataExportInterval = true, 1
+	t.Cleanup(func() {
+		common.DataExportEnabled, common.DataExportInterval = enabled, interval
+	})
+	db, err := DB.DB()
+	require.NoError(t, err)
+
+	for _, recoverDB := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			// Occupy the fixture's only connection before the first save.
+			conn, err := db.Conn(t.Context())
+			require.NoError(t, err)
+			params := QuotaDataLogParams{UserID: 1, ModelName: "test", CreatedAt: 3661, Quota: 100}
+			LogQuotaData(params)
+			stop := StartQuotaDataUpdater()
+			synctest.Wait()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if !recoverDB {
+				require.ErrorIs(t, stop(ctx), context.DeadlineExceeded)
+				synctest.Wait()
+				require.NoError(t, conn.Close())
+				return
+			}
+			// A request finishing during the write belongs to the final save.
+			params.Quota = 50
+			LogQuotaData(params)
+			require.NoError(t, conn.Close())
+			require.NoError(t, stop(ctx))
+		})
+		var rows []QuotaData
+		require.NoError(t, DB.Find(&rows).Error)
+		if recoverDB {
+			require.Len(t, rows, 1)
+			assert.Equal(t, 2, rows[0].Count)
+			assert.Equal(t, 150, rows[0].Quota)
+		} else {
+			assert.Empty(t, rows)
+		}
+	}
 }

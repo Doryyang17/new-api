@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/convdiag"
 	relaymedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/media"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oaicache"
+	sharedopenai "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/openai"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/samber/lo"
@@ -49,25 +53,10 @@ func convertChatResponseFormatToResponsesText(reqFormat *dto.ResponseFormat) jso
 	}
 
 	if reqFormat.Type == "json_schema" && len(reqFormat.JsonSchema) > 0 {
-		// Members stay raw JSON: the model fills the schema properties in
-		// their order, and a decoded map would sort them.
 		var chatSchema map[string]json.RawMessage
 		if err := kitutil.Unmarshal(reqFormat.JsonSchema, &chatSchema); err == nil {
-			for key, value := range chatSchema {
-				if key == "type" {
-					continue
-				}
+			for key, value := range sharedopenai.JSONSchemaFields(chatSchema) {
 				format[key] = value
-			}
-
-			var nested map[string]json.RawMessage
-			if err := kitutil.Unmarshal(chatSchema["json_schema"], &nested); err == nil && nested != nil {
-				for key, value := range nested {
-					if _, exists := format[key]; !exists {
-						format[key] = value
-					}
-				}
-				delete(format, "json_schema")
 			}
 		} else {
 			format["json_schema"] = reqFormat.JsonSchema
@@ -91,11 +80,38 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 		return nil, fmt.Errorf("n>1 is not supported in responses compatibility mode")
 	}
 
+	promptCacheOptions, err := oaicache.OptionsToResponses(req.PromptCacheOptions)
+	if err != nil {
+		return nil, err
+	}
+
+	if kitutil.GetJsonType(req.Prediction) == "object" {
+		var prediction struct {
+			Content any `json:"content"`
+		}
+		if err := kitutil.Unmarshal(req.Prediction, &prediction); err == nil {
+			if index := oaicache.BreakpointIndex(prediction.Content); index >= 0 {
+				return nil, fmt.Errorf("conversion to responses does not support prediction.content[%d].prompt_cache_breakpoint", index)
+			}
+		}
+	}
+
 	var instructionsParts []string
 	inputItems := make([]map[string]any, 0, len(req.Messages))
+	customCallIDs := make(map[string]struct{})
 
-	for _, msg := range req.Messages {
+	// Lifting a later instruction ahead of any breakpoint changes the prefix.
+	keepInstructions := slices.ContainsFunc(req.Messages, func(msg dto.Message) bool {
+		return oaicache.BreakpointIndex(msg.Content) >= 0
+	})
+	for index, msg := range req.Messages {
 		role := strings.TrimSpace(msg.Role)
+		marked := oaicache.BreakpointIndex(msg.Content)
+		if marked >= 0 {
+			if err := validateChatBreakpoints(&msg, role, index); err != nil {
+				return nil, err
+			}
+		}
 		if role == "" {
 			continue
 		}
@@ -104,7 +120,19 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 			callID := strings.TrimSpace(msg.ToolCallId)
 
 			var output any
-			if msg.Content == nil {
+			if marked >= 0 {
+				if callID == "" {
+					return nil, fmt.Errorf("messages[%d] requires a tool_call_id for prompt_cache_breakpoint", index)
+				}
+				var content []map[string]any
+				for _, part := range msg.ParseContent() {
+					if part.Type != dto.ContentTypeText {
+						return nil, fmt.Errorf("messages[%d]: marked tool output must contain text only", index)
+					}
+					content = append(content, responsesTextPart(part, "input_text"))
+				}
+				output = content
+			} else if msg.Content == nil {
 				output = ""
 			} else if msg.IsStringContent() {
 				output = msg.StringContent()
@@ -124,8 +152,12 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 				continue
 			}
 
+			outputType := "function_call_output"
+			if _, ok := customCallIDs[callID]; ok {
+				outputType = "custom_tool_call_output"
+			}
 			inputItems = append(inputItems, map[string]any{
-				"type":    "function_call_output",
+				"type":    outputType,
 				"call_id": callID,
 				"output":  output,
 			})
@@ -133,7 +165,7 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 		}
 
 		// Prefer mapping system/developer messages into `instructions`.
-		if role == "system" || role == "developer" {
+		if !keepInstructions && (role == "system" || role == "developer") {
 			if msg.Content == nil {
 				continue
 			}
@@ -165,133 +197,106 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 
 		if msg.Content == nil {
 			item["content"] = ""
-			inputItems = append(inputItems, item)
-
-			if role == "assistant" {
-				for _, tc := range msg.ParseToolCalls() {
-					if strings.TrimSpace(tc.ID) == "" {
-						continue
-					}
-					if tc.Type != "" && tc.Type != "function" {
-						continue
-					}
-					name := strings.TrimSpace(tc.Function.Name)
-					if name == "" {
-						continue
-					}
-					inputItems = append(inputItems, map[string]any{
-						"type":      "function_call",
-						"call_id":   tc.ID,
-						"name":      name,
-						"arguments": tc.Function.Arguments,
-					})
-				}
-			}
-			continue
-		}
-
-		if msg.IsStringContent() {
+		} else if msg.IsStringContent() {
 			item["content"] = msg.StringContent()
-			inputItems = append(inputItems, item)
-
-			if role == "assistant" {
-				for _, tc := range msg.ParseToolCalls() {
-					if strings.TrimSpace(tc.ID) == "" {
-						continue
+		} else {
+			parts := msg.ParseContent()
+			contentParts := make([]map[string]any, 0, len(parts))
+			for _, part := range parts {
+				switch part.Type {
+				case dto.ContentTypeText:
+					textType := "input_text"
+					if role == "assistant" {
+						textType = "output_text"
 					}
-					if tc.Type != "" && tc.Type != "function" {
-						continue
+					contentParts = append(contentParts, responsesTextPart(part, textType))
+				case dto.ContentTypeImageURL:
+					var sourceDetail string
+					if img := part.GetImageMedia(); img != nil {
+						sourceDetail = img.Detail
 					}
-					name := strings.TrimSpace(tc.Function.Name)
-					if name == "" {
-						continue
+					contentParts = append(contentParts, map[string]any{
+						"type":      "input_image",
+						"image_url": normalizeChatImageURLToString(part.ImageUrl),
+						"detail":    relaymedia.ResponsesImageDetail(sourceDetail),
+					})
+				case dto.ContentTypeInputAudio:
+					contentParts = append(contentParts, map[string]any{
+						"type":        "input_audio",
+						"input_audio": part.InputAudio,
+					})
+				case dto.ContentTypeFile:
+					// Responses carries the file fields on the input_file part itself.
+					inputFile := map[string]any{"type": "input_file"}
+					if file := part.GetFile(); file != nil {
+						if file.FileName != "" {
+							inputFile["filename"] = file.FileName
+						}
+						if file.FileData != "" {
+							inputFile["file_data"] = file.FileData
+						}
+						if file.FileId != "" {
+							inputFile["file_id"] = file.FileId
+						}
 					}
-					inputItems = append(inputItems, map[string]any{
-						"type":      "function_call",
-						"call_id":   tc.ID,
-						"name":      name,
-						"arguments": tc.Function.Arguments,
+					contentParts = append(contentParts, inputFile)
+				case dto.ContentTypeVideoUrl:
+					contentParts = append(contentParts, map[string]any{
+						"type":      "input_video",
+						"video_url": part.VideoUrl,
+					})
+				default:
+					contentParts = append(contentParts, map[string]any{
+						"type": part.Type,
 					})
 				}
+				if part.Type != dto.ContentTypeText && len(part.PromptCacheBreakpoint) > 0 {
+					contentParts[len(contentParts)-1]["prompt_cache_breakpoint"] = part.PromptCacheBreakpoint
+				}
 			}
-			continue
+			item["content"] = contentParts
 		}
-
-		parts := msg.ParseContent()
-		contentParts := make([]map[string]any, 0, len(parts))
-		for _, part := range parts {
-			switch part.Type {
-			case dto.ContentTypeText:
-				textType := "input_text"
-				if role == "assistant" {
-					textType = "output_text"
-				}
-				contentParts = append(contentParts, map[string]any{
-					"type": textType,
-					"text": part.Text,
-				})
-			case dto.ContentTypeImageURL:
-				var sourceDetail string
-				if img := part.GetImageMedia(); img != nil {
-					sourceDetail = img.Detail
-				}
-				contentParts = append(contentParts, map[string]any{
-					"type":      "input_image",
-					"image_url": normalizeChatImageURLToString(part.ImageUrl),
-					"detail":    relaymedia.ResponsesImageDetail(sourceDetail),
-				})
-			case dto.ContentTypeInputAudio:
-				contentParts = append(contentParts, map[string]any{
-					"type":        "input_audio",
-					"input_audio": part.InputAudio,
-				})
-			case dto.ContentTypeFile:
-				// Responses carries the file fields on the input_file part itself.
-				inputFile := map[string]any{"type": "input_file"}
-				if file := part.GetFile(); file != nil {
-					if file.FileName != "" {
-						inputFile["filename"] = file.FileName
-					}
-					if file.FileData != "" {
-						inputFile["file_data"] = file.FileData
-					}
-					if file.FileId != "" {
-						inputFile["file_id"] = file.FileId
-					}
-				}
-				contentParts = append(contentParts, inputFile)
-			case dto.ContentTypeVideoUrl:
-				contentParts = append(contentParts, map[string]any{
-					"type":      "input_video",
-					"video_url": part.VideoUrl,
-				})
-			default:
-				contentParts = append(contentParts, map[string]any{
-					"type": part.Type,
-				})
-			}
-		}
-		item["content"] = contentParts
 		inputItems = append(inputItems, item)
 
 		if role == "assistant" {
 			for _, tc := range msg.ParseToolCalls() {
-				if strings.TrimSpace(tc.ID) == "" {
+				callID := strings.TrimSpace(tc.ID)
+				if callID == "" {
 					continue
 				}
-				if tc.Type != "" && tc.Type != "function" {
+				if tc.Type == "" || tc.Type == "function" {
+					name := strings.TrimSpace(tc.Function.Name)
+					if name == "" {
+						continue
+					}
+					inputItems = append(inputItems, map[string]any{
+						"type":      "function_call",
+						"call_id":   tc.ID,
+						"name":      name,
+						"arguments": tc.Function.Arguments,
+					})
 					continue
 				}
-				name := strings.TrimSpace(tc.Function.Name)
-				if name == "" {
-					continue
+				if tc.Type == dto.CustomType && len(tc.Custom) > 0 {
+					var custom struct {
+						Name  string `json:"name"`
+						Input string `json:"input"`
+					}
+					if err := kitutil.Unmarshal(tc.Custom, &custom); err != nil {
+						continue
+					}
+					name := strings.TrimSpace(custom.Name)
+					if name == "" {
+						continue
+					}
+					customCallIDs[callID] = struct{}{}
+					inputItems = append(inputItems, map[string]any{
+						"type":    "custom_tool_call",
+						"call_id": tc.ID,
+						"name":    name,
+						"input":   custom.Input,
+					})
 				}
-				inputItems = append(inputItems, map[string]any{
-					"type":      "function_call",
-					"call_id":   tc.ID,
-					"name":      name,
-					"arguments": tc.Function.Arguments,
-				})
 			}
 		}
 	}
@@ -319,6 +324,38 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 					"description": tool.Function.Description,
 					"parameters":  tool.Function.Parameters,
 				})
+			case dto.CustomType:
+				if len(tool.Custom) > 0 {
+					var custom map[string]any
+					if err := kitutil.Unmarshal(tool.Custom, &custom); err == nil && len(custom) > 0 {
+						m := make(map[string]any, len(custom)+1)
+						for key, value := range custom {
+							if key == "format" {
+								if formatMap, ok := value.(map[string]any); ok && strings.TrimSpace(kitutil.Interface2String(formatMap["type"])) == "grammar" {
+									if grammarMap, ok := formatMap["grammar"].(map[string]any); ok {
+										flattened := make(map[string]any, len(grammarMap)+1)
+										maps.Copy(flattened, grammarMap)
+										flattened["type"] = "grammar"
+										m[key] = flattened
+										continue
+									}
+								}
+							}
+							m[key] = value
+						}
+						m["type"] = dto.CustomType
+						tools = append(tools, m)
+						continue
+					}
+				}
+				var m map[string]any
+				if b, err := kitutil.Marshal(tool); err == nil {
+					_ = kitutil.Unmarshal(b, &m)
+				}
+				if len(m) == 0 {
+					m = map[string]any{"type": tool.Type}
+				}
+				tools = append(tools, m)
 			default:
 				// Best-effort: keep original tool shape for unknown types.
 				var m map[string]any
@@ -358,6 +395,24 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 					if name, ok := fn["name"].(string); ok && name != "" {
 						toolChoiceRaw, _ = kitutil.Marshal(map[string]any{
 							"type": "function",
+							"name": name,
+						})
+					} else {
+						toolChoiceRaw, _ = kitutil.Marshal(v)
+					}
+				} else {
+					toolChoiceRaw, _ = kitutil.Marshal(v)
+				}
+			} else if t, _ := m["type"].(string); t == dto.CustomType {
+				if name, ok := m["name"].(string); ok && name != "" {
+					toolChoiceRaw, _ = kitutil.Marshal(map[string]any{
+						"type": dto.CustomType,
+						"name": name,
+					})
+				} else if custom, ok := m["custom"].(map[string]any); ok {
+					if name, ok := custom["name"].(string); ok && name != "" {
+						toolChoiceRaw, _ = kitutil.Marshal(map[string]any{
+							"type": dto.CustomType,
 							"name": name,
 						})
 					} else {
@@ -410,24 +465,26 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 	}
 
 	out := &dto.OpenAIResponsesRequest{
-		Model:             req.Model,
-		Input:             inputRaw,
-		Instructions:      instructionsRaw,
-		Stream:            req.Stream,
-		Temperature:       req.Temperature,
-		Text:              textRaw,
-		ToolChoice:        toolChoiceRaw,
-		Tools:             toolsRaw,
-		TopP:              topP,
-		FrequencyPenalty:  frequencyPenaltyRaw,
-		PresencePenalty:   presencePenaltyRaw,
-		User:              req.User,
-		ParallelToolCalls: parallelToolCallsRaw,
-		Store:             req.Store,
-		Metadata:          req.Metadata,
-		PromptCacheKey:    promptCacheKeyRaw,
-		EnableThinking:    req.EnableThinking,
-		ThinkingBudget:    req.ThinkingBudget,
+		Model:                req.Model,
+		Input:                inputRaw,
+		Instructions:         instructionsRaw,
+		Stream:               req.Stream,
+		Temperature:          req.Temperature,
+		Text:                 textRaw,
+		ToolChoice:           toolChoiceRaw,
+		Tools:                toolsRaw,
+		TopP:                 topP,
+		FrequencyPenalty:     frequencyPenaltyRaw,
+		PresencePenalty:      presencePenaltyRaw,
+		User:                 req.User,
+		ParallelToolCalls:    parallelToolCallsRaw,
+		Store:                req.Store,
+		Metadata:             req.Metadata,
+		PromptCacheKey:       promptCacheKeyRaw,
+		PromptCacheOptions:   promptCacheOptions,
+		PromptCacheRetention: req.PromptCacheRetention,
+		EnableThinking:       req.EnableThinking,
+		ThinkingBudget:       req.ThinkingBudget,
 	}
 	if req.MaxTokens != nil || req.MaxCompletionTokens != nil {
 		out.MaxOutputTokens = lo.ToPtr(maxOutputTokens)
@@ -443,4 +500,43 @@ func ChatCompletionsRequestToResponsesRequest(ctx context.Context, req *dto.Gene
 	}
 
 	return out, nil
+}
+
+func responsesTextPart(part dto.MediaContent, kind string) map[string]any {
+	out := map[string]any{"type": kind, "text": part.Text}
+	if len(part.PromptCacheBreakpoint) > 0 {
+		out["prompt_cache_breakpoint"] = part.PromptCacheBreakpoint
+	}
+	return out
+}
+
+// ParseContent skips unrecognized parts. Losing one before a marker would
+// silently move the requested boundary onto a different prefix.
+func validateChatBreakpoints(msg *dto.Message, role string, index int) error {
+	if blocks, ok := msg.Content.([]map[string]any); ok {
+		parts := make([]any, len(blocks))
+		for i := range blocks {
+			parts[i] = blocks[i]
+		}
+		msg.Content = parts
+	}
+	parts := msg.ParseContent()
+	if raw, ok := msg.Content.([]any); ok && len(raw) != len(parts) {
+		return fmt.Errorf("cannot convert messages[%d].content with prompt_cache_breakpoint: unrecognized part", index)
+	}
+	for i, part := range parts {
+		if len(part.PromptCacheBreakpoint) == 0 {
+			continue
+		}
+		path := fmt.Sprintf("messages[%d].content[%d]", index, i)
+		if err := oaicache.ValidateBreakpoint(part.PromptCacheBreakpoint, path); err != nil {
+			return err
+		}
+		text := part.Type == dto.ContentTypeText && slices.Contains([]string{"system", "developer", "tool", "function", "user"}, role)
+		media := role == "user" && (part.Type == dto.ContentTypeImageURL || part.Type == dto.ContentTypeFile)
+		if !text && !media {
+			return fmt.Errorf("conversion to responses does not support %s.prompt_cache_breakpoint", path)
+		}
+	}
+	return nil
 }
